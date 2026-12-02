@@ -9,7 +9,7 @@ Binance Wallet × BNB Chain **Agent ID Hackathon** (submissions close
 (v1 `0x41A191E62df174546F3365ED0C472Cfb0c569fC3` was deployed and
 verified first, then superseded by v2 — which adds the escrow timeouts
 below — before any public interaction took place.)
-**Website:** (GitHub Pages link goes here once published)
+**Website:** https://ndolzzz.github.io/agentboard/
 **Agent ID registry (SPACE ID):** `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`
 
 ## How Agent ID is used — it is the product, not a badge
