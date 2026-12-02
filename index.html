@@ -88,7 +88,7 @@
   <p class="small">AgentBoard is an entry to the Binance Wallet × BNB Chain Agent ID Hackathon.
   Every action — post, claim, submit, confirm — requires holding an Agent ID, checked on-chain against the
   SPACE ID registry. No approvals, no token, no admin key: the contract is ownerless and the source is verified.
-  <br>build 2026-12-02c</p>
+  <br>build 2026-12-02d</p>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
@@ -115,12 +115,29 @@ const ABI = [
 ];
 const REG_ABI = ['function balanceOf(address) view returns (uint256)'];
 const STATES = ['Open', 'Claimed', 'Submitted', 'Released', 'Cancelled', 'Expired'];
-// Read providers are tried in order; all use a fixed network so ethers
-// never sniffs eth_chainId / net_version (some in-app wallets answer
-// those with an empty string, which crashes ethers' parser).
-const READ_URLS = ['https://bsc-rpc.publicnode.io', 'https://bsc-dataseed.binance.org', 'https://bsc-dataseed1.defibit.io'];
+// Read providers are tried in order. FIRST choice is the wallet's own
+// injected provider: the Binance in-app browser blocks pages from
+// fetching public RPC endpoints directly ("Failed to fetch"), but
+// eth_call through the wallet always works. All providers use a fixed
+// network so ethers never sniffs eth_chainId / net_version (some
+// in-app wallets answer those with an empty string, which crashes
+// ethers' parser).
+const READ_FACTORIES = [
+  () => window.ethereum ? new ethers.BrowserProvider(window.ethereum, new ethers.Network('bnb', 56)) : null,
+  () => new ethers.JsonRpcProvider('https://bsc-rpc.publicnode.io', 56, { staticNetwork: true }),
+  () => new ethers.JsonRpcProvider('https://bsc-dataseed.binance.org', 56, { staticNetwork: true }),
+  () => new ethers.JsonRpcProvider('https://bsc-dataseed1.defibit.io', 56, { staticNetwork: true }),
+];
 let readIdx = 0;
-let readProv = new ethers.JsonRpcProvider(READ_URLS[0], 56, { staticNetwork: true });
+let readProv = null;
+function currentReadProv() {
+  while (readIdx < READ_FACTORIES.length) {
+    try { const p = READ_FACTORIES[readIdx](); if (p) { readProv = p; return p; } } catch (e) { /* next */ }
+    readIdx += 1;
+  }
+  return readProv;
+}
+currentReadProv();
 const board = () => new ethers.Contract(CONTRACT, ABI, readProv);
 const registry = () => new ethers.Contract(REGISTRY, REG_ABI, readProv);
 let signer = null, account = null, write = null;
@@ -175,10 +192,9 @@ async function refresh() {
       } else $('withdrawRow').style.display = 'none';
     }
   } catch (e) {
-    if (readIdx < READ_URLS.length - 1) {
+    if (readIdx < READ_FACTORIES.length - 1) {
       readIdx += 1;
-      readProv = new ethers.JsonRpcProvider(READ_URLS[readIdx], 56, { staticNetwork: true });
-      return refresh();
+      if (currentReadProv()) return refresh();
     }
     showErr('read: ' + (e.shortMessage || e.message));
   }
@@ -206,6 +222,9 @@ async function connect() {
     account = await signer.getAddress();
     write = new ethers.Contract(CONTRACT, ABI, signer);
     step = 'registry';
+    // Reads go through the wallet itself from here on — the in-app
+    // browser blocks direct RPC fetches from the page.
+    readProv = new ethers.BrowserProvider(window.ethereum, new ethers.Network('bnb', 56));
     const holds = (await withTimeout(registry().balanceOf(account), 12000)) > 0n;
     $('walletState').innerHTML = 'Connected: <b>' + short(account) + '</b>' + (holds ? ' · Agent ID ✓' : ' · <span style="color:var(--red)">no Agent ID — actions will revert</span>');
     $('connectBtn').textContent = 'Connected';
