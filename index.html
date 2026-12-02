@@ -87,14 +87,14 @@
 
   <p class="small">AgentBoard is an entry to the Binance Wallet × BNB Chain Agent ID Hackathon.
   Every action — post, claim, submit, confirm — requires holding an Agent ID, checked on-chain against the
-  SPACE ID registry. No approvals, no token, no admin key: the contract is ownerless and the source is verified.</p>
+  SPACE ID registry. No approvals, no token, no admin key: the contract is ownerless and the source is verified.
+  <br>build 2026-12-02c</p>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
 <script>
 const CONTRACT = '0xa790901DA025f50258c6320d50019e76384652fa';
 const REGISTRY = '0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F';
-const RPC = 'https://bsc-dataseed.binance.org';
 const CLAIM_WINDOW = 3 * 24 * 3600, REVIEW_WINDOW = 7 * 24 * 3600;
 const ABI = [
   'function postBounty(string title) payable',
@@ -115,9 +115,14 @@ const ABI = [
 ];
 const REG_ABI = ['function balanceOf(address) view returns (uint256)'];
 const STATES = ['Open', 'Claimed', 'Submitted', 'Released', 'Cancelled', 'Expired'];
-const readProvider = new ethers.JsonRpcProvider(RPC, 56, { staticNetwork: true });
-let read = new ethers.Contract(CONTRACT, ABI, readProvider);
-let readRetried = false;
+// Read providers are tried in order; all use a fixed network so ethers
+// never sniffs eth_chainId / net_version (some in-app wallets answer
+// those with an empty string, which crashes ethers' parser).
+const READ_URLS = ['https://bsc-rpc.publicnode.io', 'https://bsc-dataseed.binance.org', 'https://bsc-dataseed1.defibit.io'];
+let readIdx = 0;
+let readProv = new ethers.JsonRpcProvider(READ_URLS[0], 56, { staticNetwork: true });
+const board = () => new ethers.Contract(CONTRACT, ABI, readProv);
+const registry = () => new ethers.Contract(REGISTRY, REG_ABI, readProv);
 let signer = null, account = null, write = null;
 
 const $ = (id) => document.getElementById(id);
@@ -125,11 +130,12 @@ $('contractLink').href = 'https://bscscan.com/address/' + CONTRACT;
 const showErr = (m) => { $('err').textContent = m || ''; };
 const short = (a) => a.slice(0, 6) + '…' + a.slice(-4);
 const esc = (s) => s.replace(/</g, '&lt;');
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 
 async function refresh() {
+  const read = board();
   try {
-    const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('RPC timeout')), 12000));
-    const [n, agents] = await Promise.race([Promise.all([read.bountyCount(), read.distinctAgents()]), timeout]);
+    const [n, agents] = await withTimeout(Promise.all([read.bountyCount(), read.distinctAgents()]), 12000);
     $('agentCount').textContent = agents.toString();
     $('agentFill').style.width = Math.min(100, Number(agents) / 30 * 100) + '%';
     const now = Math.floor(Date.now() / 1000);
@@ -169,40 +175,42 @@ async function refresh() {
       } else $('withdrawRow').style.display = 'none';
     }
   } catch (e) {
-    if (!readRetried) {
-      readRetried = true;
-      read = new ethers.Contract(CONTRACT, ABI, new ethers.JsonRpcProvider('https://bsc-rpc.publicnode.io', 56, { staticNetwork: true }));
+    if (readIdx < READ_URLS.length - 1) {
+      readIdx += 1;
+      readProv = new ethers.JsonRpcProvider(READ_URLS[readIdx], 56, { staticNetwork: true });
       return refresh();
     }
-    showErr('Read failed: ' + (e.shortMessage || e.message));
+    showErr('read: ' + (e.shortMessage || e.message));
   }
 }
 
 async function connect() {
   showErr('');
   if (!window.ethereum) { showErr('No wallet found. Open this page inside Binance Wallet’s browser, or install a BSC wallet.'); return; }
+  let step = 'accounts';
   try {
-    // Ask the wallet directly first: some in-app providers answer
-    // eth_chainId in formats ethers' strict parser rejects
-    // ("invalid BigNumberish string: empty string"), so do not let
-    // ethers sniff the network before the account is known.
     const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
     if (!accounts || !accounts.length) { showErr('The wallet returned no account.'); return; }
+    step = 'chain';
     let chainOk = false;
     try { chainOk = BigInt(await window.ethereum.request({ method: 'eth_chainId' })) === 56n; } catch (e) { /* tolerate odd providers */ }
     if (!chainOk) {
       try { await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x38' }] }); } catch (e) { /* already on BSC in some wallets */ }
     }
-    const prov = new ethers.BrowserProvider(window.ethereum, 'any');
+    step = 'signer';
+    // Fixed Network instance: ethers must NOT detect the network —
+    // Binance's in-app provider answers net_version with an empty
+    // string, which is what produced "invalid BigNumberish string".
+    const prov = new ethers.BrowserProvider(window.ethereum, new ethers.Network('bnb', 56));
     signer = await prov.getSigner();
     account = await signer.getAddress();
     write = new ethers.Contract(CONTRACT, ABI, signer);
-    const reg = new ethers.Contract(REGISTRY, REG_ABI, readProvider);
-    const holds = (await reg.balanceOf(account)) > 0n;
+    step = 'registry';
+    const holds = (await withTimeout(registry().balanceOf(account), 12000)) > 0n;
     $('walletState').innerHTML = 'Connected: <b>' + short(account) + '</b>' + (holds ? ' · Agent ID ✓' : ' · <span style="color:var(--red)">no Agent ID — actions will revert</span>');
     $('connectBtn').textContent = 'Connected';
     refresh();
-  } catch (e) { showErr(e.shortMessage || e.message); }
+  } catch (e) { showErr('connect/' + step + ': ' + (e.shortMessage || e.message)); }
 }
 
 async function onAction(ev) {
@@ -254,8 +262,10 @@ $('postBtn').addEventListener('click', async () => {
 $('repBtn').addEventListener('click', async () => {
   const a = $('repAddr').value.trim();
   if (!ethers.isAddress(a)) { $('repOut').textContent = 'That is not a valid address.'; return; }
-  const [rep, comp, reg] = await Promise.all([read.reputationOf(a), read.completionsOf(a), new ethers.Contract(REGISTRY, REG_ABI, readProvider).balanceOf(a)]);
-  $('repOut').textContent = `${a} — reputation ${rep.toString()} (paid) · ${comp.toString()} completion(s) · holds Agent ID: ${reg > 0n ? 'yes' : 'no'}`;
+  try {
+    const [rep, comp, bal] = await Promise.all([board().reputationOf(a), board().completionsOf(a), registry().balanceOf(a)]);
+    $('repOut').textContent = `${a} — reputation ${rep.toString()} (paid) · ${comp.toString()} completion(s) · holds Agent ID: ${bal > 0n ? 'yes' : 'no'}`;
+  } catch (e) { $('repOut').textContent = 'Lookup failed: ' + (e.shortMessage || e.message); }
 });
 refresh();
 </script>
