@@ -115,8 +115,9 @@ const ABI = [
 ];
 const REG_ABI = ['function balanceOf(address) view returns (uint256)'];
 const STATES = ['Open', 'Claimed', 'Submitted', 'Released', 'Cancelled', 'Expired'];
-const readProvider = new ethers.JsonRpcProvider(RPC);
-const read = new ethers.Contract(CONTRACT, ABI, readProvider);
+const readProvider = new ethers.JsonRpcProvider(RPC, 56, { staticNetwork: true });
+let read = new ethers.Contract(CONTRACT, ABI, readProvider);
+let readRetried = false;
 let signer = null, account = null, write = null;
 
 const $ = (id) => document.getElementById(id);
@@ -127,7 +128,8 @@ const esc = (s) => s.replace(/</g, '&lt;');
 
 async function refresh() {
   try {
-    const [n, agents] = await Promise.all([read.bountyCount(), read.distinctAgents()]);
+    const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('RPC timeout')), 12000));
+    const [n, agents] = await Promise.race([Promise.all([read.bountyCount(), read.distinctAgents()]), timeout]);
     $('agentCount').textContent = agents.toString();
     $('agentFill').style.width = Math.min(100, Number(agents) / 30 * 100) + '%';
     const now = Math.floor(Date.now() / 1000);
@@ -166,18 +168,32 @@ async function refresh() {
         $('pendingInfo').textContent = `You have ${ethers.formatEther(pend)} BNB queued from a failed payment:`;
       } else $('withdrawRow').style.display = 'none';
     }
-  } catch (e) { showErr('Read failed: ' + (e.shortMessage || e.message)); }
+  } catch (e) {
+    if (!readRetried) {
+      readRetried = true;
+      read = new ethers.Contract(CONTRACT, ABI, new ethers.JsonRpcProvider('https://bsc-rpc.publicnode.io', 56, { staticNetwork: true }));
+      return refresh();
+    }
+    showErr('Read failed: ' + (e.shortMessage || e.message));
+  }
 }
 
 async function connect() {
   showErr('');
   if (!window.ethereum) { showErr('No wallet found. Open this page inside Binance Wallet’s browser, or install a BSC wallet.'); return; }
   try {
-    const prov = new ethers.BrowserProvider(window.ethereum);
-    const net = await prov.getNetwork();
-    if (net.chainId !== 56n) {
-      await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x38' }] });
+    // Ask the wallet directly first: some in-app providers answer
+    // eth_chainId in formats ethers' strict parser rejects
+    // ("invalid BigNumberish string: empty string"), so do not let
+    // ethers sniff the network before the account is known.
+    const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    if (!accounts || !accounts.length) { showErr('The wallet returned no account.'); return; }
+    let chainOk = false;
+    try { chainOk = BigInt(await window.ethereum.request({ method: 'eth_chainId' })) === 56n; } catch (e) { /* tolerate odd providers */ }
+    if (!chainOk) {
+      try { await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x38' }] }); } catch (e) { /* already on BSC in some wallets */ }
     }
+    const prov = new ethers.BrowserProvider(window.ethereum, 'any');
     signer = await prov.getSigner();
     account = await signer.getAddress();
     write = new ethers.Contract(CONTRACT, ABI, signer);
